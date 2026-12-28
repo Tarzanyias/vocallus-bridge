@@ -193,7 +193,7 @@ function hoursPrompt(cfg) {
   return s;
 }
 /* MINUTE_LIMITS */
-const PLAN_MINUTES = { pro: Number(process.env.PRO_MINUTES || 1000), max: Number(process.env.MAX_MINUTES || 1500) };
+const PLAN_MINUTES = { pro: Number(process.env.PRO_MINUTES || 300), max: Number(process.env.MAX_MINUTES || 1000) };
 const usageCache = new Map();
 
 function monthOf(tz) {
@@ -921,8 +921,10 @@ const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-2.5-flash';
 const OPENAI_REALTIME_MODEL = process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime';
 const OPENAI_VOICE = process.env.OPENAI_VOICE || 'marin';
 /* VOICE_SET */
-const GEMINI_VOICES = { default: VOICE, female: process.env.GEMINI_VOICE_FEMALE || 'Kore', male: process.env.GEMINI_VOICE_MALE || 'Charon' };
-const OPENAI_VOICES = { default: OPENAI_VOICE, female: process.env.OPENAI_VOICE_FEMALE || 'coral', male: process.env.OPENAI_VOICE_MALE || 'cedar' };
+const GEMINI_VOICES = { default: VOICE, female: process.env.GEMINI_VOICE_FEMALE || VOICE, male: process.env.GEMINI_VOICE_MALE || 'Charon',
+  mfmale: 'Sulafat', mmale: 'Algieba', rmale: 'Orus' };   // Max voices: Sofia, Marcus, James
+const OPENAI_VOICES = { default: OPENAI_VOICE, female: process.env.OPENAI_VOICE_FEMALE || OPENAI_VOICE, male: process.env.OPENAI_VOICE_MALE || 'cedar',
+  mfmale: 'coral', mmale: 'ash', rmale: 'echo' };
 const OPENAI_TRANSCRIBE_MODEL = process.env.OPENAI_TRANSCRIBE_MODEL || 'gpt-4o-transcribe';
 const OPENAI_TEXT_MODEL = process.env.OPENAI_TEXT_MODEL || 'gpt-4.1-mini';
 
@@ -1064,7 +1066,7 @@ function openAgent(cfg, o) {
   const elevenId = ELEVEN_VOICES[cfg.voice];
   const useEleven = !!(elevenId && ELEVEN_KEY);
   app.log.info(`Agent for ${cfg.uid || 'default line'}: ${cfg.provider || 'gemini'}, voice=${cfg.voice || 'default'}` +
-    (useEleven ? ' (ElevenLabs)' : (elevenId ? ' (ELEVENLABS_API_KEY missing - default voice)' : '')));
+    (useEleven ? ' (ElevenLabs)' : ''));
   if (useEleven) o = withEleven(o, elevenId);
   return (cfg.provider === 'openai' ? openaiAgent : geminiAgent)(cfg, o);
 }
@@ -1086,10 +1088,9 @@ app.get('/api/agent/status', async (req, reply) => {
     problem: ''
   };
   const eid = ELEVEN_VOICES[out.voice];
-  if (eid) {
+  if (eid && ELEVEN_KEY) {              // no ElevenLabs key -> Google voices, nothing to report
     out.engine = 'elevenlabs';
-    if (!ELEVEN_KEY) out.problem = 'eleven-missing';
-    else {
+    {
       try {
         const r = await fetch(`https://api.elevenlabs.io/v1/voices/${eid}`, { headers: { 'xi-api-key': ELEVEN_KEY } });
         if (!r.ok) {
@@ -1437,6 +1438,7 @@ async function notifyOwner(uid, title, body, link) {
       tokens,
       notification: { title: String(title).slice(0, 100), body: String(body || '').slice(0, 240) },
       webpush: {
+        headers: { Urgency: 'high', TTL: '86400' },
         fcmOptions: { link: link || `${SITE_URL}/Pages/history.html` },
         notification: { icon: `${SITE_URL}/Images/favicon.png` }
       }
@@ -1647,7 +1649,8 @@ app.get('/demo-call', { websocket: true }, (sock, req) => {
     } else if (m.type === 'voice' && live && agent && cfg && hooks && !closed) {
       // Switch voice mid-call: start a new session in the new voice, then hand over.
       const want = String(m.voice || '');
-      const allowed = want === 'default' || (['pro', 'max'].includes(cfg.plan) && ['female', 'male'].includes(want));
+      const allowed = want === 'default' || (['pro', 'max'].includes(cfg.plan) && ['female', 'male'].includes(want)) ||
+        (cfg.plan === 'max' && ['mmale', 'mfmale', 'rmale'].includes(want));
       if (!allowed || want === cfg.voice || switching) return send({ type: 'switched', voice: cfg.voice, same: true });
       switching = true;
       const oldVoice = cfg.voice, oldName = cfg.agentName;
