@@ -66,6 +66,9 @@ async function loadConfig(uid) {
     provider = ai.provider === 'openai' ? 'openai' : 'gemini';
     key = (ai.apiKey && (!ai.provider || ai.provider === 'gemini' || ai.provider === 'openai')) ? ai.apiKey : null;
   }
+  /* FORWARD_LOOP: the business line that forwards to Solana can never be the phone Solana sends calls to */
+  const bizDigits = String(u.forwardingFrom || '').replace(/\D/g, '').slice(-10);
+  const usPhone = v => (/^\+1\d{10}$/.test(v || '') && v.slice(2) !== bizDigits) ? v : '';
   return {
     uid,
     provider,
@@ -84,8 +87,8 @@ async function loadConfig(uid) {
     services: cleanServices(u.services),
     afterHours: ['message', 'book', 'forward', 'closed'].includes(u.afterHours) ? u.afterHours : 'message',
     afterHoursMessage: String(u.afterHoursMessage || '').slice(0, 400),
-    afterHoursForward: /^\+1\d{10}$/.test(u.afterHoursForward || '') ? u.afterHoursForward : '',
-    backupNumber: /^\+1\d{10}$/.test(u.backupNumber || '') ? u.backupNumber : ''
+    afterHoursForward: usPhone(u.afterHoursForward),
+    backupNumber: usPhone(u.backupNumber)
   };
 }
 
