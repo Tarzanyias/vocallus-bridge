@@ -1742,6 +1742,114 @@ app.post('/api/setup/website', async (req, reply) => {
   } finally { setupBusy--; }
 });
 
+/* ---------------- owner dashboard (OWNER_DASH) ---------------- */
+// Only these Google accounts can open it. The main one is stored as a fingerprint so the address isn't in the code.
+// More people: put their emails in ADMIN_EMAILS (comma separated).
+const OWNER_HASHES = ['2bcc6a0f495973f0699a5613d8bd9b4a49ef0fe7dc0fa046e2c8ca5920227206'];
+const isOwner = (d) => {
+  const e = String((d && d.email) || '').trim().toLowerCase();
+  if (!e || !d.email_verified) return false;
+  return String(process.env.ADMIN_EMAILS || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean).includes(e) ||
+    OWNER_HASHES.includes(crypto.createHash('sha256').update(e).digest('hex'));
+};
+const within = (p, ms) => { let t; return Promise.race([p, new Promise((_, no) => { t = setTimeout(() => no(new Error('timed out')), ms); })]).finally(() => clearTimeout(t)); };
+let aiCheck = { at: 0, key: '', res: null };
+async function checkAi() {                        // a tiny real request: also notices when the credit has run out
+  if (!DEFAULT_KEY) return { ok: false, note: 'GEMINI_API_KEY is missing in Northflank.' };
+  if (aiCheck.res && aiCheck.key === DEFAULT_KEY && Date.now() - aiCheck.at < (aiCheck.res.ok ? 600000 : 60000)) return aiCheck.res;
+  let res;
+  try {
+    await geminiTextOnce(DEFAULT_KEY, '', [{ role: 'user', parts: [{ text: 'Reply with OK' }] }], undefined, 'gemini-3.5-flash-lite', { maxOutputTokens: 20 });
+    res = { ok: true, note: 'Key works.' };
+  } catch (e) {
+    const m = e.message || '';
+    res = e.status === 402 || /credit|billing|payment/i.test(m) ? { ok: false, note: 'Out of credit. Add more in AI Studio.' }
+      : e.status === 429 ? { ok: false, note: 'Out of quota right now. Check billing in AI Studio.' }
+      : /api key|401|403|permission/i.test(m) ? { ok: false, note: 'Google rejected the key. Update GEMINI_API_KEY in Northflank.' }
+      : { ok: false, note: 'Google is not answering right now.' };
+  }
+  aiCheck = { at: Date.now(), key: DEFAULT_KEY, res };
+  return res;
+}
+let dashCache = { at: 0, data: null };
+app.get('/api/admin/overview', async (req, reply) => {
+  setCors(req, reply);
+  reply.header('Cache-Control', 'no-store');
+  const m = (req.headers.authorization || '').match(/^Bearer (.+)$/);
+  if (!m || !db) return reply.code(401).send({ error: 'Please sign in.' });
+  let who;
+  try { who = await admin.auth().verifyIdToken(m[1]); } catch { return reply.code(401).send({ error: 'Please sign in again.' }); }
+  if (!isOwner(who)) return reply.code(403).send({ error: 'This Google account is not the owner.' });
+  if (dashCache.data && Date.now() - dashCache.at < 15000) return dashCache.data;
+
+  const host = req.headers.host;
+  const settle = async (p, ms = 9000) => { try { return { v: await within(p, ms) }; } catch (e) { return { e: String(e.message || e).slice(0, 160) }; } };
+  const [site, ai, bal, nums, subs, sbal, users] = await Promise.all([
+    settle(fetch(SITE_URL, { signal: AbortSignal.timeout(8000) }).then(r => r.status)),
+    settle(checkAi(), 22000),
+    settle(twilioApi('/Balance.json')),
+    settle(twilioApi('/IncomingPhoneNumbers.json?PageSize=200')),
+    settle(stripe ? stripe.subscriptions.list({ status: 'active', limit: 100 }) : Promise.reject(new Error('no key'))),
+    settle(stripe ? stripe.balance.retrieve() : Promise.reject(new Error('no key'))),
+    settle(db.collection('users').limit(1000).get(), 15000)
+  ]);
+
+  const rows = [];
+  if (users.v) users.v.forEach(d => rows.push({ id: d.id, u: d.data() || {} }));
+  const paying = new Set(((subs.v && subs.v.data) || []).map(x => x.id));
+  const people = await Promise.all(rows.map(async ({ id, u }) => {
+    const plan = ['pro', 'max'].includes(u.plan) ? u.plan : 'none';
+    let mins = null;
+    if (plan !== 'none' || u.phoneNumber) { try { mins = (await within(minutesUsed(id, u.timezone || DEFAULT_TZ), 9000)).mins; } catch {} }
+    const c = u.createdAt && u.createdAt.toDate ? u.createdAt.toDate().toISOString() : null;
+    return {
+      name: clip(u.name, 60), company: clip(u.company, 80), email: clip(u.email, 120), plan,
+      paying: plan === 'none' ? false : subs.v ? paying.has(u.stripeSubscriptionId) : null,
+      phone: u.phoneNumber || '', minutes: mins, limit: PLAN_MINUTES[plan] || 0, joined: c
+    };
+  }));
+  const rank = { max: 2, pro: 1, none: 0 };
+  people.sort((a, b) => rank[b.plan] - rank[a.plan] || String(b.joined || '').localeCompare(String(a.joined || '')));
+
+  const list = (nums.v && nums.v.incoming_phone_numbers) || [];
+  const numbers = list.map(n => {
+    const o = people.find(p => p.phone === n.phone_number);
+    return { number: n.phone_number, owner: o ? (o.company || o.name || o.email) : '', ok: String(n.voice_url || '').includes(host) };
+  });
+  const wrong = numbers.filter(n => !n.ok).length;
+  const cash = (l) => (l || []).filter(x => x.currency === 'usd').reduce((t, x) => t + x.amount, 0) / 100;
+  let monthly = null;
+  if (subs.v) monthly = subs.v.data.reduce((t, x) => t + x.items.data.reduce((q, i) => {
+    const pr = i.price || {}, rec = pr.recurring || {};
+    const per = { month: 1, year: 12, week: 12 / 52, day: 12 / 365 }[rec.interval] || 1;
+    return q + (pr.unit_amount || 0) * (i.quantity || 1) / (per * (rec.interval_count || 1));
+  }, 0), 0) / 100;
+  const denied = (e) => /permission|not have the required|rak_/i.test(e || '');
+  const twBal = bal.v ? Number(bal.v.balance) : null;
+
+  const data = {
+    at: new Date().toISOString(),
+    services: [
+      { name: 'Website', ok: site.v === 200, note: site.v === 200 ? 'vocallus.com is loading.' : 'vocallus.com is not loading.', link: 'https://app.netlify.com' },
+      { name: 'Phone server', ok: true, note: 'Answering. Running for ' + (process.uptime() < 3600 ? Math.max(1, Math.round(process.uptime() / 60)) + ' min.' : Math.round(process.uptime() / 3600) + ' hr.'), link: 'https://app.northflank.com' },
+      { name: 'Customer accounts', ok: !!users.v, note: users.v ? 'Database is working.' : 'Could not read the database.', link: 'https://console.firebase.google.com/project/vocallus-aa81e' },
+      { name: 'Google AI', ok: !!(ai.v && ai.v.ok), note: ai.v ? ai.v.note : 'Google is not answering right now.', link: 'https://aistudio.google.com/billing' },
+      { name: 'Twilio phone lines', ok: !!nums.v && !wrong, note: !nums.v ? 'Could not reach Twilio. Check the auth token.' : wrong ? wrong + (wrong === 1 ? ' number points' : ' numbers point') + ' to the wrong server.' : list.length + (list.length === 1 ? ' number' : ' numbers') + ' connected.', link: 'https://console.twilio.com' },
+      { name: 'Stripe payments', ok: !!subs.v, note: subs.v ? 'Connected.' : stripe ? 'Could not reach Stripe. Check the key.' : 'STRIPE_SECRET_KEY is missing.', link: 'https://dashboard.stripe.com' }
+    ],
+    money: {
+      twilio: Number.isFinite(twBal) ? twBal : null,
+      twilioMinutes: Number.isFinite(twBal) ? Math.max(0, Math.floor(twBal / 0.0125)) : null,
+      monthly, stripeAvailable: sbal.v ? cash(sbal.v.available) : null, stripePending: sbal.v ? cash(sbal.v.pending) : null,
+      stripeNote: sbal.v ? '' : denied(sbal.e) ? 'Your Stripe key cannot read the balance.' : 'Could not read it.'
+    },
+    counts: { total: people.length, free: people.filter(p => p.plan === 'none').length, pro: people.filter(p => p.plan === 'pro').length, max: people.filter(p => p.plan === 'max').length },
+    customers: people, numbers
+  };
+  dashCache = { at: Date.now(), data };
+  return data;
+});
+
 app.get('/api/config', async (req, reply) => {
   setCors(req, reply);
   return { vapidKey: process.env.FIREBASE_VAPID_KEY || '' };
@@ -2022,6 +2130,8 @@ app.post('/api/account/delete', async (req, reply) => {
   try { await admin.auth().deleteUser(user.uid); }
   catch (e) { app.log.error('Delete account (auth): ' + e.message); }
 
+  // An old open tab may write to the account while it is being deleted - clean up once more.
+  setTimeout(() => { db.recursiveDelete(db.doc(`users/${user.uid}`)).catch(() => {}); }, 8000);
   app.log.info(`Deleted account ${user.uid}`);
   return { deleted: true };
 });
