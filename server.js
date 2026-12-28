@@ -1369,8 +1369,8 @@ const keyError = (provider, m) => /api key|unauthori|401|invalid.*key/i.test(m)
 // Newest model first. If one is busy, out of quota, slow or retired, the next one answers.
 const TEXT_LADDER = [...new Set([
   process.env.GEMINI_TEXT_MODEL,
-  'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite',
-  'gemini-3-flash-preview', 'gemini-3.1-flash-lite'
+  'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash',
+  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3-flash-preview'
 ].filter(Boolean))];
 const textRest = new Map();   // key+model -> skip until this time
 async function geminiText(key, system, contents, tools, gen) {
@@ -1386,7 +1386,8 @@ async function geminiText(key, system, contents, tools, gen) {
       const gone = e.status === 404 || /not found|not supported|no longer available/i.test(e.message);
       const busy = e.status === 429 || e.status >= 500 || e.name === 'TimeoutError' || e.name === 'TypeError' ||
         /high demand|overloaded|unavailable|try again later|quota|exhausted/i.test(e.message);
-      if (!gone && !busy) throw e;                        // bad key, bad request: another model won't help
+      const odd = e.status === 400 && !/api key/i.test(e.message);   // this model refused the request, an older one may not
+      if (!gone && !busy && !odd) throw e;                // bad key: another model won't help
       textRest.set(id(model), Date.now() + (gone ? 6 * 3600000 : 60000));
       app.log.warn(`${model}: ${gone ? 'not available' : 'busy'} - trying the next model`);
     }
@@ -1397,15 +1398,23 @@ async function geminiText(key, system, contents, tools, gen) {
 }
 async function geminiTextOnce(key, system, contents, tools, model, gen) {
   const body = { contents };
-  if (gen) body.generationConfig = gen;
+  const g4 = /^gemini-(helium|4-)/.test(model);   // these think hard by default, which is slow and costs more: keep it light
+  const cfg4 = { ...(gen || {}) }; delete cfg4.temperature;
+  if (g4) body.generationConfig = { ...cfg4, thinkingConfig: { thinkingLevel: 'low' } };
+  else if (gen) body.generationConfig = gen;
   if (system) body.systemInstruction = { parts: [{ text: system }] };
   if (tools) body.tools = tools;
-  const res = await fetch(
+  const ask = () => fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, /* KEY_HEADER_TEXT */
     { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body),
       signal: AbortSignal.timeout(gen ? 40000 : 20000) }
   );
-  const j = await res.json().catch(() => ({}));
+  let res = await ask();
+  let j = await res.json().catch(() => ({}));
+  if (res.status === 400 && g4 && !/api key/i.test((j.error && j.error.message) || '')) {   // setting refused: ask again without it
+    if (gen) body.generationConfig = cfg4; else delete body.generationConfig;
+    res = await ask(); j = await res.json().catch(() => ({}));
+  }
   if (!res.ok) throw Object.assign(new Error((j.error && j.error.message) || `Gemini error ${res.status}`), { status: res.status });
   return j;
 }
