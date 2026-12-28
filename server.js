@@ -88,9 +88,79 @@ async function loadConfig(uid) {
     afterHours: ['message', 'book', 'forward', 'closed'].includes(u.afterHours) ? u.afterHours : 'message',
     afterHoursMessage: String(u.afterHoursMessage || '').slice(0, 400),
     afterHoursForward: usPhone(u.afterHoursForward),
-    backupNumber: usPhone(u.backupNumber)
+    backupNumber: usPhone(u.backupNumber),
+    line: u.phoneNumber || '',
+    bizLine: bizDigits.length === 10 ? '+1' + bizDigits : '',
+    team: {                                        // "I'm available": a real person can take calls
+      on: u.teamOn === true,
+      phone: (/^\+1\d{10}$/.test(u.teamPhone || '') && u.teamPhone !== u.phoneNumber) ? u.teamPhone : '',
+      when: ['open', 'always', 'custom'].includes(u.teamWhen) ? u.teamWhen : 'open',
+      from: /^\d\d:\d\d$/.test(u.teamFrom || '') ? u.teamFrom : '09:00',
+      to: /^\d\d:\d\d$/.test(u.teamTo || '') ? u.teamTo : '17:00'
+    },
+    ask: {                                         // what she asks before booking
+      address: ['auto', 'always', 'never'].includes(u.askAddress) ? u.askAddress : 'auto',
+      email: u.askEmail === true,
+      extra: String(u.askExtra || '').replace(/\s+/g, ' ').trim().slice(0, 300)
+    },
+    bookingNext: String(u.bookingNext || '').replace(/\s+/g, ' ').trim().slice(0, 300)
   };
 }
+
+/* ---------------- a real person (TEAM) ---------------- */
+// Off unless the owner turns on "I'm available". Inside the hours they picked, their phone rings first and Solana
+// answers if nobody takes it in about 4 rings (6 seconds each). She can also ring them in the middle of a call.
+const TEAM_RING_SEC = Math.min(30, Math.max(10, Number(process.env.TEAM_RING_SECONDS || 22)));
+const teamCalls = new Map();                       // id -> one attempt to reach a person
+function teamNow(cfg) {
+  const t = cfg && cfg.team;
+  if (!t || !t.on || !t.phone || cfg.noTeam) return false;
+  if (t.when === 'always') return true;
+  if (t.when === 'open') return isOpenNow(cfg);
+  const n = nowInTz(cfg.tz).min, a = toMin(t.from), b = toMin(t.to);
+  return a <= b ? n >= a && n < b : n >= a || n < b;                 // 18:00 to 02:00 works too
+}
+function toolsFor(cfg) {
+  const all = TOOLS[0].functionDeclarations;
+  return teamNow(cfg) ? all : all.filter(f => f.name !== 'connect_to_person');
+}
+function newTeamCall(o) {
+  const id = crypto.randomUUID();
+  teamCalls.set(id, Object.assign({ id, at: Date.now(), accepted: 0, done: false }, o));
+  return id;
+}
+// callerId is the Solana number: the owner knows what the call is, and a phone that forwards back to us is easy to spot.
+function teamDial(host, id, phone, line) {
+  const u = (p) => xml(`https://${host}/${p}?t=${id}`);
+  return `<Dial answerOnBridge="true" timeout="${TEAM_RING_SEC}" timeLimit="3600" callerId="${xml(line)}" action="${u('team-result')}" method="POST">` +
+    `<Number url="${u('team-whisper')}" method="POST">${xml(phone)}</Number></Dial>`;
+}
+const spoken = (n) => { const d = String(n || '').replace(/\D/g, '').slice(-10); return d.length === 10 ? [...d].join(' ') : 'a private number'; };
+async function finishTeamCall(t) {                 // the person hung up, or the caller gave up
+  if (t.done) return;
+  t.done = true;
+  const now = Date.now();
+  try {
+    if (t.mode === 'handoff') {
+      const act = { type: 'connect_to_person', at: admin.firestore.Timestamp.now(), ok: !!t.accepted };
+      const sec = Math.round((now - t.startedAt) / 1000);
+      if (t.callRef) await t.callRef.set({ status: 'completed', durationSec: sec, endedAt: admin.firestore.FieldValue.serverTimestamp(),
+        actions: admin.firestore.FieldValue.arrayUnion(act) }, { merge: true });
+      const lines = t.transcript.concat([{ who: t.cfg.agentName, text: t.accepted ? '(Connected the caller to a person on the team.)' : '(Rang the team. The caller hung up before anyone answered.)' }]);
+      await finishCall(t.cfg, t.callRef, lines, t.from, sec);
+    } else if (t.accepted) {
+      const ref = await t.callRef;
+      if (ref) await ref.set({ status: 'answered-by-you', durationSec: Math.max(1, Math.round((now - t.accepted) / 1000)),
+        endedAt: admin.firestore.FieldValue.serverTimestamp(), summary: 'You answered this call yourself.' }, { merge: true });
+    } else {
+      await logQuickCall(t.uid, t.from, 'missed');
+      await notifyOwner(t.uid, `Missed call from ${fmtNum(t.from)}`, 'They hung up while your phone was ringing, before Solana could answer.');
+    }
+  } catch (e) { app.log.error('Team call log failed: ' + e.message); }
+}
+setInterval(() => {                                // nothing heard back from the phone company: close it out
+  for (const [id, t] of teamCalls) if (Date.now() - t.at > 90 * 60000) { teamCalls.delete(id); if (!t.moved) finishTeamCall(t); }
+}, 10 * 60000).unref();
 
 /* ---------------- time helpers ---------------- */
 
@@ -325,8 +395,11 @@ const TOOLS = [{
         properties: {
           date: { type: 'STRING', description: 'Date as YYYY-MM-DD' },
           time: { type: 'STRING', description: '24-hour time HH:MM, for example 14:30' },
-          customer_name: { type: 'STRING' },
-          customer_phone: { type: 'STRING', description: 'Callback number if the caller gives a different one' },
+          customer_name: { type: 'STRING', description: 'First and last name' },
+          customer_phone: { type: 'STRING', description: 'The phone number the caller confirmed' },
+          address: { type: 'STRING', description: 'Full address of the job, only when the business goes to the customer or asks for it' },
+          email: { type: 'STRING', description: 'Email, only if the business asks for it' },
+          details: { type: 'STRING', description: 'Answers to any extra questions the business asks before booking' },
           reason: { type: 'STRING', description: 'Short reason for the visit' },
           service: { type: 'STRING', description: 'Which service from the business list' }
         },
@@ -344,6 +417,17 @@ const TOOLS = [{
           message: { type: 'STRING', description: 'What the caller needs, in a sentence or two' }
         },
         required: ['caller_name', 'message']
+      }
+    },
+    {
+      name: 'connect_to_person',
+      description: 'Ring a real person at the business and put them on this call. Use it when the caller wants a person, in any words. First tell the caller you will try the team.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          caller_name: { type: 'STRING', description: 'The caller\'s name if you know it' },
+          reason: { type: 'STRING', description: 'What they need, in under 10 words' }
+        }
       }
     },
     {
@@ -370,6 +454,7 @@ async function runTool(cfg, name, args, callerPhone) {
       a.date = String(args.date || ''); a.time = (result && result.time) || String(args.time || '');
       a.name = String(args.customer_name || '').slice(0, 100); a.reason = String(args.reason || '').slice(0, 200);
       a.ok = !!(result && result.booked);
+      if (args.address) a.address = String(args.address).slice(0, 200);
     } else if (name === 'take_message') {
       a.name = String(args.caller_name || '').slice(0, 100); a.ok = !!(result && result.saved);
     }
@@ -379,6 +464,9 @@ async function runTool(cfg, name, args, callerPhone) {
 }
 async function runToolInner(cfg, name, args, callerPhone) {
   if (name === 'end_call') return { ok: true };
+  if (name === 'connect_to_person') {              // real calls handle this before they get here
+    return { ringing: false, note: 'This is only a test, so no phone was rung. Say that on a real call you would ring the team now, and carry on helping.' };
+  }
   try {
     if (name === 'check_availability') {
       const svc = findService(cfg, args.service);
@@ -402,13 +490,17 @@ async function runToolInner(cfg, name, args, callerPhone) {
         customerPhone: args.customer_phone || callerPhone || '',
         start: admin.firestore.Timestamp.fromDate(start),
         end: admin.firestore.Timestamp.fromDate(end),
-        notes: args.reason || '',
+        notes: [args.reason, args.address && 'Address: ' + args.address, args.email && 'Email: ' + args.email, args.details]
+          .filter(Boolean).map(x => String(x).slice(0, 400)).join('\n'),
+        address: String(args.address || '').slice(0, 200),
+        customerEmail: String(args.email || '').slice(0, 120),
         source: 'ai',
         callId: cfg.callRef ? cfg.callRef.id : null,
         createdAt: admin.firestore.FieldValue.serverTimestamp()
       });
       app.log.info(`Booked ${args.date} ${time} for ${args.customer_name} (user ${cfg.uid})`);
-      return { booked: true, date: args.date, time: to12(time) };
+      return { booked: true, date: args.date, time: to12(time),
+        tell_caller: cfg.bookingNext || 'They are on the calendar. The team will call this number if anything changes.' };
     }
     if (name === 'take_message') {
       const message = {
@@ -497,10 +589,72 @@ app.get('/health', async () => ({
 app.get('/', async () => ({ message: 'Vocallus bridge is running' }));
 
 app.post('/incoming-call', async (req, reply) => {
-  const host = req.headers.host;
   const to = (req.body && req.body.To) || '';
   const from = (req.body && req.body.From) || '';
   app.log.info(`Incoming call to ${to} from ${from}`);
+  // We rang the owner and their phone company forwarded it straight back here. Refuse it, so the first call goes to Solana.
+  if (to && from === to) return reply.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response><Reject reason="busy"/></Response>');
+  return answerCall(req, reply, to, from, false);
+});
+
+/* The person's phone: what they hear when they pick up, and the 1 key */
+app.post('/team-whisper', async (req, reply) => {
+  const t = teamCalls.get(String((req.query || {}).t || ''));
+  let line = 'You have a business call. Press 1 to take it.';
+  if (t) {
+    const biz = t.cfg.business ? ' for ' + t.cfg.business : '';
+    line = t.mode === 'handoff'
+      ? `${t.name ? clip(t.name, 60) : 'A caller'} is asking to talk to a person${biz}.${t.reason ? ' About: ' + clip(t.reason, 100) + '.' : ''} Press 1 to take the call.`
+      : `Call${biz} from ${spoken(t.from)}. Press 1 to take it.`;
+  }
+  const act = xml(`https://${req.headers.host}/team-accept?t=${t ? t.id : ''}`);
+  return reply.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response>' +
+    `<Gather numDigits="1" timeout="6" action="${act}" method="POST"><Say>${xml(line)}</Say><Pause length="2"/><Say>Press 1 to take it.</Say></Gather><Hangup/></Response>`);
+});
+app.post('/team-accept', async (req, reply) => {
+  const t = teamCalls.get(String((req.query || {}).t || ''));
+  const yes = req.body && req.body.Digits === '1';
+  if (yes && t && !t.accepted) {
+    t.accepted = Date.now();
+    if (t.mode === 'first' && db) {
+      t.callRef = db.collection(`users/${t.uid}/calls`).add({ from: t.from, status: 'in-progress', answeredBy: 'person',
+        startedAt: admin.firestore.FieldValue.serverTimestamp() }).catch(e => { app.log.error('Call log failed: ' + e.message); return null; });
+    }
+  }
+  return reply.type('text/xml').send(`<?xml version="1.0" encoding="UTF-8"?><Response>${yes ? '' : '<Hangup/>'}</Response>`);   // empty = connect them
+});
+/* Ringing is over: either they talked, the caller hung up, or nobody took it and Solana steps in */
+app.post('/team-result', async (req, reply) => {
+  const b = req.body || {}, t = teamCalls.get(String((req.query || {}).t || ''));
+  const talked = b.DialBridged === 'true' || !!(t && t.accepted);
+  const gone = ['completed', 'canceled', 'failed', 'busy', 'no-answer'].includes(b.CallStatus);
+  if (talked || gone) {
+    if (t) {
+      if (talked && !t.accepted) t.accepted = Date.now() - (Number(b.DialCallDuration) || 0) * 1000;
+      teamCalls.delete(t.id);
+      finishTeamCall(t);
+    }
+    return reply.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+  }
+  if (t && t.mode === 'handoff') {
+    app.log.info('Nobody took the call - back to ' + t.cfg.agentName);
+    return reply.type('text/xml').send(streamXml(req.headers.host, t.uid, t.from, t.id));
+  }
+  if (t) teamCalls.delete(t.id);
+  return answerCall(req, reply, (t && t.to) || b.To || '', (t && t.from) || b.From || '', true);
+});
+
+function streamXml(host, uid, from, resume) {
+  return '<?xml version="1.0" encoding="UTF-8"?><Response>' + (resume === '' ? '<Pause length="5"/>' : '') + '<Connect>' +
+    `<Stream url="wss://${host}/media-stream">` +
+    `<Parameter name="uid" value="${xml(uid)}" />` +
+    `<Parameter name="from" value="${xml(from)}" />` +
+    (resume && resume !== 'rang' ? `<Parameter name="resume" value="${xml(resume)}" />` : '') +
+    '</Stream></Connect></Response>';
+}
+
+async function answerCall(req, reply, to, from, rang) {
+  const host = req.headers.host;
 
   let uid = '';
   try {
@@ -523,6 +677,11 @@ app.post('/incoming-call', async (req, reply) => {
         }
         await logQuickCall(tenant.uid, from, 'out-of-minutes');
         return sayAndHang(reply, "Sorry, we can't take your call right now. Please try again later. Goodbye.");
+      }
+      // Their own phone first. Skipped when that phone is the business line that forwards here: it already rang.
+      if (!rang && teamNow(cfg) && cfg.team.phone !== cfg.bizLine && cfg.team.phone !== from) {
+        const id = newTeamCall({ mode: 'first', uid: tenant.uid, cfg, from, to });
+        return reply.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response>' + teamDial(host, id, cfg.team.phone, to) + '</Response>');
       }
       if (!isOpenNow(cfg)) {
         if (cfg.afterHours === 'closed') {
@@ -551,20 +710,17 @@ app.post('/incoming-call', async (req, reply) => {
   /* RING_FIRST */
   // A phone rings every 6 seconds. Let it ring once and pick up around the 2nd ring, a bit different each time.
   // (<Pause> as the first verb = Twilio keeps ringing and answers after it.)
+  if (rang) return reply.type('text/xml').send(streamXml(host, uid, from, 'rang'));   // it already rang long enough
   await new Promise(ok => setTimeout(ok, Math.random() * 1500));
-  return reply.type('text/xml').send(
-    '<?xml version="1.0" encoding="UTF-8"?><Response><Pause length="5"/><Connect>' +
-    `<Stream url="wss://${host}/media-stream">` +
-    `<Parameter name="uid" value="${xml(uid)}" />` +
-    `<Parameter name="from" value="${xml(from)}" />` +
-    '</Stream></Connect></Response>'
-  );
-});
+  return reply.type('text/xml').send(streamXml(host, uid, from, ''));
+}
 
 /* ---------------- the bridge ---------------- */
 
-app.get('/media-stream', { websocket: true }, (twilio) => {
-  let streamSid = null, agent = null, cfg = null, from = '', callRef = null, startedAt = Date.now();
+app.get('/media-stream', { websocket: true }, (twilio, wsReq) => {
+  twilio.vcHost = wsReq.headers.host;
+  let streamSid = null, agent = null, cfg = null, from = '', callRef = null, startedAt = Date.now(), limitFrom = Date.now();
+  let callSid = '', moving = false, handed = '', gone = false;   // moving: a person's phone is about to ring
   const transcript = [];
   /* CALL_SAVINGS */
   const MAX_CALL_MS = Math.max(2, Number(process.env.MAX_CALL_MINUTES || 10)) * 60000;
@@ -584,7 +740,7 @@ app.get('/media-stream', { websocket: true }, (twilio) => {
     return speech;
   };
   function hangUp(why) {
-    if (byeAt) return;
+    if (byeAt || moving) return;
     byeAt = Date.now();
     app.log.info(`Ending call (${why})`);
     const wait = () => {
@@ -598,10 +754,10 @@ app.get('/media-stream', { websocket: true }, (twilio) => {
   function startWatch() {
     lastVoice = Date.now();
     watch = setInterval(() => {
-      if (byeAt || !agent) return;
+      if (byeAt || moving || !agent) return;
       const now = Date.now();
-      if (now - startedAt > MAX_CALL_MS) return hangUp('time limit');
-      if (!wrapSent && now - startedAt > MAX_CALL_MS - 60000 && agent.nudge) {
+      if (now - limitFrom > MAX_CALL_MS) return hangUp('time limit');
+      if (!wrapSent && now - limitFrom > MAX_CALL_MS - 60000 && agent.nudge) {
         wrapSent = true;
         agent.nudge('(Note: this call is almost at its time limit. Politely wrap up now: offer to take a message if needed, say goodbye, then call end_call.)');
       }
@@ -617,6 +773,38 @@ app.get('/media-stream', { websocket: true }, (twilio) => {
     }, 1000);
   }
 
+  /* Solana puts a person on the call: she finishes her sentence, then the caller hears ringing. */
+  async function toPerson(args) {
+    const no = { ringing: false, note: 'Nobody can come to the phone right now. Say so kindly, then offer to help or take a message.' };
+    if (moving) return { ringing: true };
+    if (byeAt || !callSid || cfg.noTeam) return no;
+    let fresh = cfg;
+    try { fresh = await loadConfig(cfg.uid); } catch {}            // the owner may have just switched it off
+    if (moving || gone || !teamNow(fresh) || !fresh.line) return no;
+    moving = true;
+    const asked = Date.now(), host = twilio.vcHost;
+    const id = newTeamCall({ mode: 'handoff', uid: cfg.uid, cfg, from, to: fresh.line, callRef, startedAt, transcript,
+      name: args.caller_name, reason: args.reason });
+    const go = async () => {
+      const now = Date.now();
+      const talking = now < playUntil + 300 || now - lastOut < 900 || (lastOut < asked && now - asked < 2500);
+      if (talking && now - asked < 10000) return void setTimeout(go, 200);
+      if (gone) { teamCalls.delete(id); return; }                 // they hung up first
+      handed = id;
+      try {
+        await twilioApi(`/Calls/${callSid}.json`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ Twiml: '<Response>' + teamDial(host, id, fresh.team.phone, fresh.line) + '</Response>' }) });
+      } catch (e) {
+        app.log.error('Could not ring the team: ' + e.message);
+        handed = ''; moving = false; cfg.noTeam = true; teamCalls.delete(id);
+        if (gone) wrapUp();
+        else { lastVoice = Date.now(); if (agent && agent.nudge) agent.nudge('(Note: the team could not be reached. Tell the caller, then offer to help or take a message.)'); }
+      }
+    };
+    setTimeout(go, 400);
+    return { ringing: true, note: 'Their phone rings after you finish speaking. If you have not said it yet, say only: "One moment, let me try the team." Then stay quiet.' };
+  }
+
   twilio.on('message', async (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
@@ -625,11 +813,20 @@ app.get('/media-stream', { websocket: true }, (twilio) => {
       streamSid = msg.start.streamSid;
       const p = msg.start.customParameters || {};
       from = p.from || '';
-      try { cfg = await loadConfig(p.uid || null); }
-      catch (e) { app.log.error('Config load failed: ' + e.message); cfg = await loadConfig(null); }
+      callSid = msg.start.callSid || '';
+      const back = p.resume ? teamCalls.get(p.resume) : null;      // coming back after nobody picked up
+      if (back && back.mode === 'handoff') {
+        teamCalls.delete(back.id); back.moved = true;
+        cfg = back.cfg; cfg.noTeam = true; callRef = back.callRef; startedAt = back.startedAt;
+        transcript.push(...back.transcript);
+        if (callRef) callRef.set({ actions: admin.firestore.FieldValue.arrayUnion({ type: 'connect_to_person', at: admin.firestore.Timestamp.now(), ok: false }) }, { merge: true }).catch(() => {});
+      } else {
+        try { cfg = await loadConfig(p.uid || null); }
+        catch (e) { app.log.error('Config load failed: ' + e.message); cfg = await loadConfig(null); }
+      }
       if (!cfg.key) { app.log.error('No AI key for this call'); try { twilio.close(); } catch {} return; }
       app.log.info(`Call started for ${cfg.uid || 'default line'} from ${from} (${cfg.provider || 'gemini'})`);
-      if (cfg.uid && db) {
+      if (cfg.uid && db && !callRef) {
         try {
           callRef = await db.collection(`users/${cfg.uid}/calls`).add({
             from, startedAt: admin.firestore.FieldValue.serverTimestamp(), status: 'in-progress'
@@ -640,9 +837,11 @@ app.get('/media-stream', { websocket: true }, (twilio) => {
       agent = openAgent(cfg, {
         io: 'phone',
         tools: !!cfg.uid,
-        system: buildSystem(cfg, from, 'call'),
-        greet: GREET,
-        runTool: (name, args) => name === 'end_call'
+        system: buildSystem(cfg, from, 'call') + (back
+          ? '\n\nThis call is already in progress. The conversation so far:\n' + transcriptText(transcript).slice(-6000) +
+            '\n\nYou just rang the team and nobody could pick up. Do not greet the caller again and do not offer to ring the team again.' : ''),
+        greet: back ? 'You are back with the caller. In one or two short sentences, say sorry, nobody could get to the phone, and offer to help or take a message so the team can call back.' : GREET,
+        runTool: (name, args) => name === 'connect_to_person' ? toPerson(args || {}) : name === 'end_call'
           ? (hangUp('goodbye'), { ok: true, note: 'Hanging up when your goodbye finishes. Do not start anything new.' })
           : runTool(cfg, name, args, from),
         onAudio: (b64) => {
@@ -661,7 +860,7 @@ app.get('/media-stream', { websocket: true }, (twilio) => {
     } else if (msg.event === 'media') {
       const p = msg.media.payload, now = Date.now(), speech = loud(p);
       if (speech) { lastVoice = now; nudged = 0; }
-      if (!agent) return;
+      if (!agent || moving) return;
       talkRun = speech ? Math.min(talkRun + 1, 15) : Math.max(talkRun - 1, 0);
       if (!greetOver) {
         greetOver = (greetSaid && now > playUntil - 200) || (lastOut && now > playUntil + 1500) || now - startedAt > 15000;
@@ -683,9 +882,7 @@ app.get('/media-stream', { websocket: true }, (twilio) => {
     }
   });
 
-  twilio.on('close', async () => {
-    clearInterval(watch); clearTimeout(byeTimer);
-    if (agent) agent.close();
+  async function wrapUp() {
     const durationSec = Math.round((Date.now() - startedAt) / 1000);
     if (callRef) {
       try {
@@ -697,6 +894,12 @@ app.get('/media-stream', { websocket: true }, (twilio) => {
       } catch {}
     }
     finishCall(cfg, callRef, transcript, from, durationSec).catch(() => {});
+  }
+  twilio.on('close', async () => {
+    gone = true;
+    clearInterval(watch); clearTimeout(byeTimer);
+    if (agent) agent.close();
+    if (!handed) await wrapUp();                    // ringing a person: the call goes on without this connection
   });
 });
 
@@ -956,7 +1159,7 @@ function lowerTypes(s) {
   for (const k of Object.keys(s)) o[k] = (k === 'type' && typeof s[k] === 'string') ? s[k].toLowerCase() : lowerTypes(s[k]);
   return o;
 }
-const OPENAI_TOOLS = TOOLS[0].functionDeclarations.map(f => ({
+const openaiTools = (cfg) => toolsFor(cfg).map(f => ({
   type: 'function', name: f.name, description: f.description, parameters: lowerTypes(f.parameters)
 }));
 
@@ -1139,11 +1342,11 @@ function geminiAgentOnce(cfg, o, model) {
       systemInstruction: { parts: [{ text: o.system }] },
       inputAudioTranscription: {},
       outputAudioTranscription: {},
-      realtimeInputConfig: { automaticActivityDetection: {   // less jumpy: ignore small noises, let people finish
-        startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', prefixPaddingMs: 100, silenceDurationMs: 700
+      realtimeInputConfig: { automaticActivityDetection: {   // less jumpy: ignore small noises (no extra wait before she replies)
+        startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', prefixPaddingMs: 100
       } }
     };
-    if (o.tools) setup.tools = TOOLS;
+    if (o.tools) setup.tools = [{ functionDeclarations: toolsFor(cfg) }];
     ws.send(JSON.stringify({ setup }));
   });
   ws.on('message', async (data) => {
@@ -1265,7 +1468,7 @@ function openaiAgent(cfg, o) {
         input: { format: fmt, transcription: { model: OPENAI_TRANSCRIBE_MODEL }, turn_detection: { type: 'server_vad' } },
         output: { format: fmt, voice: OPENAI_VOICES[cfg.voice] || OPENAI_VOICE }
       },
-      tools: o.tools ? OPENAI_TOOLS : [],
+      tools: o.tools ? openaiTools(cfg) : [],
       tool_choice: 'auto'
     } });
   });
@@ -1438,7 +1641,7 @@ async function chatReply(cfg, key, system, msgs, withTools) {
   if (cfg.provider === 'openai') {
     const messages = [{ role: 'system', content: system }]
       .concat(msgs.map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text })));
-    const tools = withTools ? OPENAI_TOOLS.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) : undefined;
+    const tools = withTools ? openaiTools(cfg).map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) : undefined;
     for (let i = 0; i < 5; i++) {
       const m = await openaiChat(key, messages, tools);
       if (!m.tool_calls || !m.tool_calls.length) return (m.content || '').trim();
@@ -1453,7 +1656,7 @@ async function chatReply(cfg, key, system, msgs, withTools) {
   }
   const contents = msgs.map(m => ({ role: m.role === 'user' ? 'user' : 'model', parts: [{ text: m.text }] }));
   for (let i = 0; i < 5; i++) {
-    const j = await geminiText(key, system, contents, withTools ? TOOLS : undefined);
+    const j = await geminiText(key, system, contents, withTools ? [{ functionDeclarations: toolsFor(cfg) }] : undefined);
     const parts = partsOf(j);
     const calls = parts.filter(p => p.functionCall);
     if (!calls.length) return parts.map(p => p.text || '').join('').trim();
@@ -1548,12 +1751,23 @@ function buildSystem(cfg, from, channel) {
   if (cfg.uid) {
     s += hoursPrompt(cfg);
     s += ' To book: ask what day they want, call check_availability for that date, offer a few of the returned times,' +
-      ' get their name, confirm the date and time back to them, then call book_appointment. Never invent open times.' +
+      ' then collect the details below, confirm the date and time back to them, then call book_appointment. Never invent open times.' +
       ' Say times in 12-hour format like 2:30 PM.';
     s += ' Before booking, always spell the caller\'s name back letter by letter, for example "So that is R-A-Y-A-A-N, is that right?".'
       + ' If they say no, ask them to spell it and spell it back again until they say yes.'
       + ' Then repeat the day, date and time and only call book_appointment after they clearly say yes.'
       + ' Never book a time in the past or a time check_availability did not return.';
+    s += '\n\nBefore you book, collect these one at a time, never all at once: their first and last name; the best phone number' +
+      (channel === 'call' && from ? ' (read back the number they are calling from and ask if it is the right one to reach them)' : '') +
+      (cfg.ask.address === 'always' ? '; their full address, read back to check it'
+        : cfg.ask.address === 'auto' ? '; and, only if the work happens at the customer\'s home or business (like a repair, cleaning or delivery), the full address, read back to check it' : '') +
+      (cfg.ask.email ? '; their email, spelled back to check it' : '') + '.' +
+      (cfg.ask.extra ? ` The business also wants to know: ${cfg.ask.extra} Put the answers in "details".` : '') +
+      ' After booking, tell the caller what happens next using "tell_caller" from the tool. Do not promise a text or email.';
+    s += teamNow(cfg)
+      ? '\n\nTalking to a person: someone may be able to come to the phone now. If the caller wants a person in any words (human, representative, the owner, a manager, "someone real", a staff member by name), is upset, or has an emergency you cannot solve, get their name and what it is about in a few words if you do not have it, say "let me try the team", and call connect_to_person. Never promise that someone will pick up. Do not offer it when you can help yourself. This replaces any earlier instruction about callers who want a person.'
+      : '\n\nTalking to a person: nobody can come to the phone right now. If the caller wants a person in any words, say so honestly' +
+        (isOpenNow(cfg) ? '' : ', say when the business opens') + ', and offer to help yourself or take a message so the team can call back. Never say you will transfer them. This replaces any earlier instruction about callers who want a person.';
   }
   if (cfg.about) {
     s += `\n\nAbout the business: ${cfg.about}`;
@@ -1695,7 +1909,7 @@ function cleanSetup(j, agent) {
     'What you do:\n- Greet the caller and find out their name and why they are calling.\n' +
     '- Answer simple questions using the facts below. If something is not listed, say you are not sure and offer to take a message. Never make things up.\n' +
     '- Book appointments when someone asks, using the calendar.\n' +
-    '- If someone needs a person, take a message: their name, the best number to call back, and a short reason.' +
+    '- If someone wants a person and nobody can come to the phone, take a message: their name, the best number to call back, and a short reason.' +
     (facts.length ? '\n\nFacts about the business:\n' + facts.map(f => '- ' + f).join('\n') : '') +
     (faqs.length ? '\n\nCommon questions:\n' + faqs.map(f => `Q: ${f.q}\nA: ${f.a}`).join('\n') : '') +
     '\n\nAlways be polite and patient. Before the call ends, repeat back any booking or message so the caller knows it is handled.';
@@ -1796,14 +2010,15 @@ app.get('/api/admin/overview', async (req, reply) => {
 
   const host = req.headers.host;
   const settle = async (p, ms = 9000) => { try { return { v: await within(p, ms) }; } catch (e) { return { e: String(e.message || e).slice(0, 160) }; } };
-  const [site, ai, bal, nums, subs, sbal, users] = await Promise.all([
+  const [site, ai, bal, nums, subs, sbal, users, ports] = await Promise.all([
     settle(fetch(SITE_URL, { signal: AbortSignal.timeout(8000) }).then(r => r.status)),
     settle(checkAi(), 22000),
     settle(twilioApi('/Balance.json')),
     settle(twilioApi('/IncomingPhoneNumbers.json?PageSize=200')),
     settle(stripe ? stripe.subscriptions.list({ status: 'active', limit: 100 }) : Promise.reject(new Error('no key'))),
     settle(stripe ? stripe.balance.retrieve() : Promise.reject(new Error('no key'))),
-    settle(db.collection('users').limit(1000).get(), 15000)
+    settle(db.collection('users').limit(1000).get(), 15000),
+    settle(db.collection('portRequests').limit(100).get())
   ]);
 
   const rows = [];
@@ -1855,6 +2070,7 @@ app.get('/api/admin/overview', async (req, reply) => {
       monthly, stripeAvailable: sbal.v ? cash(sbal.v.available) : null, stripePending: sbal.v ? cash(sbal.v.pending) : null,
       stripeNote: sbal.v ? '' : denied(sbal.e) ? 'Your Stripe key cannot read the balance.' : 'Could not read it.'
     },
+    ports: ports.v ? ports.v.docs.map(x => { const p = x.data() || {}; return { uid: x.id, phone: p.phone, name: p.name, carrier: p.carrier, address: p.address, email: p.email, company: p.company, needsPin: p.needsPin, status: p.status }; }).filter(p => p.status !== 'done') : [],
     counts: { total: people.length, free: people.filter(p => p.plan === 'none').length, pro: people.filter(p => p.plan === 'pro').length, max: people.filter(p => p.plan === 'max').length },
     customers: people, numbers
   };
@@ -2132,6 +2348,7 @@ app.post('/api/account/delete', async (req, reply) => {
   }
 
   // 3. All their data (user doc + calls, appointments, private keys, push tokens).
+  db.doc(`portRequests/${user.uid}`).delete().catch(() => {});
   try { await db.recursiveDelete(db.doc(`users/${user.uid}`)); }
   catch (e) {
     app.log.error('Delete account (data): ' + e.message);
@@ -2146,6 +2363,75 @@ app.post('/api/account/delete', async (req, reply) => {
   setTimeout(() => { db.recursiveDelete(db.doc(`users/${user.uid}`)).catch(() => {}); }, 8000);
   app.log.info(`Deleted account ${user.uid}`);
   return { deleted: true };
+});
+
+/* ---------------- move a customer's own number here (PORT_IN) ---------------- */
+// The customer asks here. The paperwork (phone bill, account number, PIN) goes through the Twilio Console, never through this site.
+async function portCheck(phone) {
+  const r = await fetch(`https://numbers.twilio.com/v1/Porting/Portability/PhoneNumber/${encodeURIComponent(phone)}`,
+    { headers: { Authorization: 'Basic ' + Buffer.from(`${TW_SID}:${TW_TOKEN}`).toString('base64') }, signal: AbortSignal.timeout(12000) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || typeof j.portable !== 'boolean') throw new Error(j.message || 'no answer');
+  return j;
+}
+const portPhone = (v) => { let d = String(v || '').replace(/\D/g, ''); if (d.length === 11 && d[0] === '1') d = d.slice(1); return /^[2-9]\d{9}$/.test(d) ? '+1' + d : ''; };
+app.post('/api/numbers/port', async (req, reply) => {
+  const user = await requireUser(req, reply);
+  if (!user) return reply;
+  const b = req.body || {}, d = user.data || {}, phone = portPhone(b.phone);
+  if (!['pro', 'max'].includes(d.plan)) return reply.code(403).send({ error: 'Choose a plan before moving a number.' });
+  if (!phone) return reply.code(400).send({ error: 'Enter a 10-digit US phone number.' });
+  if (phone === d.phoneNumber) return reply.code(400).send({ error: 'That number is already on Vocallus.' });
+  if (d.portRequest && ['requested', 'submitted'].includes(d.portRequest.status)) return reply.code(409).send({ error: 'You already have a move in progress.' });
+  const name = clip(b.name, 100), carrier = clip(b.carrier, 80), address = clip(b.address, 200);
+  if (!name || !carrier || !address) return reply.code(400).send({ error: 'Fill in every box, exactly like your phone bill.' });
+  if (b.agree !== true) return reply.code(400).send({ error: 'Check the box to say the number is yours.' });
+  let check = null;
+  try { check = await portCheck(phone); } catch (e) { app.log.warn('Portability check: ' + e.message); }
+  if (check && !check.portable) return reply.code(400).send({ error: 'That number can’t be moved right now. You can still keep it with call forwarding.' });
+  const now = admin.firestore.FieldValue.serverTimestamp();
+  await db.doc(`portRequests/${user.uid}`).set({ phone, name, carrier, address, email: clip(d.email, 120), company: clip(d.company, 80),
+    checked: !!check, needsPin: check ? !!check.pin_and_account_number_required : null, status: 'requested', at: now });
+  await db.doc(`users/${user.uid}`).set({ portRequest: { phone, status: 'requested', at: now } }, { merge: true });
+  dashCache = { at: 0, data: null };
+  tellOwner('Someone wants to move a number', `${clip(d.company || d.name || d.email, 60)}: ${fmtNum(phone)}`).catch(() => {});
+  return { ok: true };
+});
+async function tellOwner(title, body) {            // alert on your own devices, if you turned alerts on
+  const all = await db.collection('users').limit(1000).get(), ids = [];
+  all.forEach(x => { if (isOwner({ email: (x.data() || {}).email, email_verified: true })) ids.push(x.id); });
+  for (const id of ids.slice(0, 3)) await notifyOwner(id, title, body, `${SITE_URL}/Pages/admin.html`);
+}
+app.post('/api/admin/port', async (req, reply) => {
+  setCors(req, reply);
+  const m = (req.headers.authorization || '').match(/^Bearer (.+)$/);
+  let who; try { who = await admin.auth().verifyIdToken(m[1]); } catch { return reply.code(401).send({ error: 'Please sign in again.' }); }
+  if (!isOwner(who)) return reply.code(403).send({ error: 'This Google account is not the owner.' });
+  const b = req.body || {}, uid = String(b.uid || '');
+  if (!/^[\w-]{6,128}$/.test(uid)) return reply.code(400).send({ error: 'Unknown customer.' });
+  const ref = db.doc(`portRequests/${uid}`), r = (await ref.get()).data();
+  if (!r) return reply.code(404).send({ error: 'That request is gone.' });
+  const save = async (status, more) => {
+    await ref.set({ status }, { merge: true });
+    await db.doc(`users/${uid}`).set(Object.assign({ portRequest: { phone: r.phone, status } }, more || {}), { merge: true });
+    dashCache = { at: 0, data: null };
+    return { ok: true, status };
+  };
+  if (b.status === 'submitted' || b.status === 'problem') return save(b.status);
+  if (b.status !== 'done') return reply.code(400).send({ error: 'Unknown step.' });
+  let list;
+  try { list = (await twilioApi('/IncomingPhoneNumbers.json?PhoneNumber=' + encodeURIComponent(r.phone))).incoming_phone_numbers || []; }
+  catch (e) { return reply.code(502).send({ error: 'Twilio: ' + e.message }); }
+  const n = list.find(x => x.phone_number === r.phone);
+  if (!n) return reply.code(409).send({ error: 'Twilio does not have this number yet. Try again after the move finishes.' });
+  await twilioApi(`/IncomingPhoneNumbers/${n.sid}.json`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ VoiceUrl: `https://${req.headers.host}/incoming-call`, VoiceMethod: 'POST', FriendlyName: `vocallus-${uid}` }) });
+  const u = (await db.doc(`users/${uid}`).get()).data() || {};
+  const out = await save('done', { phoneNumber: r.phone, twilioNumberSid: n.sid, numberSource: 'ported', forwardingFrom: '',
+    numberCreatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  await notifyOwner(uid, 'Your number has moved', `Solana now answers ${fmtNum(r.phone)} directly. You can turn call forwarding off.`, `${SITE_URL}/Pages/dashboard.html`);
+  if (u.phoneNumber && u.phoneNumber !== r.phone) out.old = u.phoneNumber;      // still rented in Twilio until you release it there
+  return out;
 });
 
 /* ---------------- delete (release) the account's number ---------------- */
