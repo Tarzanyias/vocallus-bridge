@@ -1342,8 +1342,8 @@ function geminiAgentOnce(cfg, o, model) {
       systemInstruction: { parts: [{ text: o.system }] },
       inputAudioTranscription: {},
       outputAudioTranscription: {},
-      realtimeInputConfig: { automaticActivityDetection: {   // less jumpy: ignore small noises (no extra wait before she replies)
-        startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', prefixPaddingMs: 100
+      realtimeInputConfig: { automaticActivityDetection: {   // less jumpy: ignore small noises; shorter silence wait = snappier replies
+        startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', prefixPaddingMs: 100, silenceDurationMs: 400
       } }
     };
     if (o.tools) setup.tools = [{ functionDeclarations: toolsFor(cfg) }];
@@ -1412,7 +1412,7 @@ function geminiAgentOnce(cfg, o, model) {
 
 /* LIVE_FALLBACK */
 // Try the usual Gemini Live model; if Google refuses it before the call starts, try the next one.
-const LIVE_MODELS = [...new Set([MODEL, 'gemini-3.8-live', 'gemini-2.5-flash-native-audio-preview-12-2025'].filter(Boolean))];
+const LIVE_MODELS = ['gemini-3.8-live', 'gemini-2.5-flash-native-audio-preview-12-2025'];
 let liveGood = null;
 function geminiAgent(cfg, o) {
   const order = liveGood ? [liveGood, ...LIVE_MODELS.filter(m => m !== liveGood)] : LIVE_MODELS;
