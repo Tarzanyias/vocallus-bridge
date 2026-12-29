@@ -1342,8 +1342,8 @@ function geminiAgentOnce(cfg, o, model) {
       systemInstruction: { parts: [{ text: o.system }] },
       inputAudioTranscription: {},
       outputAudioTranscription: {},
-      realtimeInputConfig: { automaticActivityDetection: {   // less jumpy: ignore small noises; shorter silence wait = snappier replies
-        startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', prefixPaddingMs: 100, silenceDurationMs: 400
+      realtimeInputConfig: { automaticActivityDetection: {   // less jumpy: ignore small noises; balanced wait = natural without cutting in
+        startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', prefixPaddingMs: 100, silenceDurationMs: 550
       } }
     };
     if (o.tools) setup.tools = [{ functionDeclarations: toolsFor(cfg) }];
