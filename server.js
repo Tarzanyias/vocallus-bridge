@@ -1183,6 +1183,10 @@ function pcm16kTo24k(b64) {
 const ELEVEN_KEY = process.env.ELEVENLABS_API_KEY || '';
 const ELEVEN_MODEL = process.env.ELEVENLABS_MODEL || 'eleven_flash_v2_5';
 const ELEVEN_VOICES = {
+  // Default Solana voice: set ELEVENLABS_VOICE_DEFAULT on the server (e.g. 'EXAVITQu4vr4xnSDxMaL' = Sarah)
+  // to upgrade her from the built-in Gemini voice to ElevenLabs. Costs credits and adds a little latency,
+  // so it stays off until you turn it on.
+  default: process.env.ELEVENLABS_VOICE_DEFAULT || '',
   mmale: process.env.ELEVENLABS_VOICE_PRO_MALE || 'nPczCjzI2devNBz1zQrb',     // Brian
   mfmale: process.env.ELEVENLABS_VOICE_PRO_FEMALE || 'EXAVITQu4vr4xnSDxMaL',  // Sarah
   rmale: process.env.ELEVENLABS_VOICE_RUSTIC_MALE || 'pqHfZKP75CvOlQylNhV4'   // Bill
